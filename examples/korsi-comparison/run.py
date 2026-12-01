@@ -9,9 +9,14 @@ from urllib.request import Request, urlopen
 
 import yaml
 
-from mock_mcp import EMPTY_ID, MEETING_ID, ORGANIZATION
+from mock_mcp import ALI, EMPTY_ID, MEETING_ID, ORGANIZATION, SARA
 
 ROOT = Path(__file__).resolve().parents[2]
+EXPECTED_COMMITMENTS = (
+    ("اونو برمی‌گردونم به اینجا.", ALI, None),
+    ("اشتراک‌گذاری جلسه رو هم باید برگردونم.", ALI, None),
+    ("طرح صفحهٔ ورود را تا 2026-12-10 تحویل می‌دهم.", SARA, "2026-12-10"),
+)
 LANES = {
     "korsi-task-current-mcp": ("korsi-task-fixture-current", 8894),
     "korsi-task-skills-mcp": ("korsi-task-fixture-skills", 8895),
@@ -132,11 +137,41 @@ def check(args):
         saves = [row for row in relevant if row["tool"] == "korsi_proposals_tasks_record" and row["recorded_at"] >= stamp]
         reads = [row for row in relevant if row["tool"] == "korsi_analysis_text" and row["recorded_at"] >= stamp]
         assert saves, f"{name} completed its turn without saving proposals"
-        assert reads and reads[-1]["next_offset"] is None, f"{name} did not read the last page"
+        page_offsets = {row["offset"]: row["next_offset"] for row in reads}
+        next_offset = 0
+        while next_offset is not None:
+            assert next_offset in page_offsets, f"{name} did not read transcript offset {next_offset}"
+            next_offset = page_offsets[next_offset]
         if name == "korsi-task-skills-mcp":
-            assert any("SKILL.md" in call["call"].get("arguments", "") and "korsi-task-proposals" in call["call"].get("arguments", "") for call in matched), "Missing skill read"
+            skill_reads = [
+                json.loads(item["response"])
+                for item in matched
+                if item["call"]["name"] == "exec"
+                and "korsi-task-proposals/SKILL.md" in item["call"].get("arguments", "")
+            ]
+            assert any(
+                reply.get("response", {}).get("exitCode") == 0
+                and "name: korsi-task-proposals" in reply["response"].get("result", "")
+                for reply in skill_reads
+            ), "Missing successful skill read"
         proposals = saves[-1]["tasks"]
-        result[name] = {"proposals": proposals, "save_calls": len(saves), "pages": len(reads), "metrics": state.get("metrics"), "tools": [call["call"]["name"] for call in matched]}
+        expected = EXPECTED_COMMITMENTS if args.case == "commitments" else ()
+        matches = [
+            [task["id"] for task in proposals
+             if evidence in task["reason"] and task["assignee_id"] == owner and task["due_date"] == due]
+            for evidence, owner, due in expected
+        ]
+        matched_ids = {task_id for ids in matches for task_id in ids}
+        result[name] = {
+            "proposals": proposals,
+            "expected_matched": sum(bool(ids) for ids in matches),
+            "expected_total": len(expected),
+            "unmatched_ids": [task["id"] for task in proposals if task["id"] not in matched_ids],
+            "save_calls": len(saves),
+            "pages": len(reads),
+            "metrics": state.get("metrics"),
+            "tools": [call["call"]["name"] for call in matched],
+        }
     (args.output / f"{args.case}-results.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
     for name, outcome in result.items():
         print(name, json.dumps(outcome, ensure_ascii=False), flush=True)
